@@ -49,7 +49,8 @@ async def verificar_entrega(restauracion: bool) -> None:
         catalogo = (
             (await gateway.get("/api/juegos/catalogo", headers=cabecera)).raise_for_status().json()
         )
-        juego = next(j for j in catalogo if j["tipo_juego"] == "maquina" and j["habilitado"])
+        # El catálogo puede incluir juegos de prueba de la regresión; el humo usa el del seed.
+        juego = next(j for j in catalogo if j["nombre_juego"] == "Tragamonedas")
         sesion = (await gateway.post("/api/juegos/sesiones", headers=cabecera)).raise_for_status()
         partida = await gateway.post(
             "/api/juegos/apuestas",
