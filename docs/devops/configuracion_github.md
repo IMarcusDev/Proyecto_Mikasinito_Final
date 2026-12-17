@@ -57,7 +57,8 @@ EOF
 
 `ID_DEL_REVISOR` se obtiene con `gh api users/<usuario> --jq .id`. Una vez publicado el Release
 desde `main`, abre **Actions → cd-main → Run workflow**, elige `main` y escribe su etiqueta.
-GitHub pide la aprobación adicional de los revisores si el entorno los tiene configurados.
+GitHub pide la aprobación adicional de los revisores si el entorno los tiene configurados. Consulta
+la [guía de entrega y reversión](despliegue-reversion.md).
 
 ## 4. Secretos y variables
 
