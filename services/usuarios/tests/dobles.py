@@ -85,7 +85,7 @@ class RepoUsuarios(_Repos):
     async def por_correo(self, correo: str, *, bloquear: bool = False) -> Usuario | None:
         return next((u for u in self.d.usuarios.values() if u.correo == correo), None)
 
-    async def por_id(self, id_usuario: UUID) -> Usuario | None:
+    async def por_id(self, id_usuario: UUID, *, bloquear: bool = False) -> Usuario | None:
         return self.d.usuarios.get(id_usuario)
 
     async def estado_para_jugar(
