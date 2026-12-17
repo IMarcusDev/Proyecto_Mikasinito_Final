@@ -33,7 +33,7 @@ class PremioNoAplicado(ErrorServicioExterno):
     """La billetera confirmó que revirtió el crédito del premio."""
 
 
-async def _post(url: str, cuerpo: dict[str, Any]) -> httpx.Response:
+async def _post(url: str, cuerpo: dict[str, Any] | list[dict[str, Any]]) -> httpx.Response:
     try:
         return await obtener_cliente_http().post(url, json=cuerpo)
     except httpx.HTTPError as error:
@@ -105,13 +105,34 @@ async def auditar(
     config = obtener_configuracion()
     respuesta = await _post(
         f"{config.url_ms_auditoria.rstrip('/')}/auditoria/eventos",
-        {
-            "tipo_evento": evento,
-            "descripcion_evento": evento.replace("_", " ").capitalize(),
-            "id_usuario": str(usuario),
-            "ip_origen": ip,
-            "datos_nuevos": {"id_partida": str(partida), **datos},
-        },
+        _datos_evento(evento, usuario, partida, ip, datos),
     )
     if not respuesta.is_success:
         raise ErrorServicioExterno("La auditoría de la partida no está disponible.", regla="RN-20")
+
+
+async def auditar_apuesta_y_resultado(
+    usuario: UUID, partida: UUID, ip: str, monto: int, resultado: dict[str, Any]
+) -> None:
+    config = obtener_configuracion()
+    respuesta = await _post(
+        f"{config.url_ms_auditoria.rstrip('/')}/auditoria/eventos/lote",
+        [
+            _datos_evento("apuesta", usuario, partida, ip, {"monto": monto}),
+            _datos_evento("resultado_partida", usuario, partida, ip, resultado),
+        ],
+    )
+    if not respuesta.is_success:
+        raise ErrorServicioExterno("La auditoría de la partida no está disponible.", regla="RN-20")
+
+
+def _datos_evento(
+    evento: str, usuario: UUID, partida: UUID, ip: str, datos: dict[str, Any]
+) -> dict[str, Any]:
+    return {
+        "tipo_evento": evento,
+        "descripcion_evento": evento.replace("_", " ").capitalize(),
+        "id_usuario": str(usuario),
+        "ip_origen": ip,
+        "datos_nuevos": {"id_partida": str(partida), **datos},
+    }

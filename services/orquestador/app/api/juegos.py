@@ -15,12 +15,13 @@ from app.api.dependencias import requiere_roles
 from app.application import partidas
 from app.application.seguridad import UsuarioAutenticado
 from app.infrastructure import consultas
-from app.infrastructure.bd import obtener_sesion
+from app.infrastructure.bd import obtener_sesion, obtener_sesion_apuesta
 from app.infrastructure.modelos import ReglaPago
 
 router = APIRouter(prefix="/juegos", tags=["juegos"])
 Jugador = Annotated[UsuarioAutenticado, Depends(requiere_roles("jugador"))]
 Conexion = Annotated[AsyncSession, Depends(obtener_sesion)]
+ConexionApuesta = Annotated[AsyncSession, Depends(obtener_sesion_apuesta)]
 
 
 class PagoRespuesta(BaseModel):
@@ -90,7 +91,7 @@ async def cerrar_sesion(id_sesion: UUID, jugador: Jugador, db: Conexion) -> None
 async def registrar_apuesta(
     datos: ApuestaEntrada,
     jugador: Jugador,
-    db: Conexion,
+    db: ConexionApuesta,
     solicitud: Request,
 ) -> ApuestaRespuesta:
     try:
