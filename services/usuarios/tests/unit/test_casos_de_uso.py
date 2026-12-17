@@ -26,7 +26,9 @@ from app.application.cuentas import (
     ReintentarVerificaciones,
     SolicitudRegistro,
 )
+from app.application.movimientos_juego import MovimientoJuego, RegistrarMovimientoJuego
 from app.application.puertos import Usuario
+from app.domain.billetera import TipoTransaccion
 from app.domain.cuenta import EstadoCuenta
 from app.domain.errores import (
     ErrorConflicto,
@@ -46,6 +48,7 @@ from tests.dobles import (
     HasherSimple,
     IdentidadSimulada,
     Reloj,
+    RepoUsuarios,
     TotpSimple,
 )
 
@@ -108,6 +111,31 @@ class Entorno:
 @pytest.fixture
 def e() -> Entorno:
     return Entorno()
+
+
+async def test_la_apuesta_alerta_y_bloquea_segun_el_consumo_regular(e: Entorno) -> None:
+    usuario = await e.jugador_activo()
+    e.fijar_saldo(usuario, 2500)
+    registrar = RegistrarMovimientoJuego(e.base.unidad, e.auditoria, e.reloj)
+    apuesta = MovimientoJuego(usuario.id_usuario, uuid.uuid4(), TipoTransaccion.APUESTA, 1750, IP)
+    e.base.datos.pausados.add(usuario.id_usuario)
+    with pytest.raises(ErrorReglaNegocio, match="en pausa"):
+        await registrar.ejecutar(apuesta)
+    e.base.datos.pausados.clear()
+
+    primero = await registrar.ejecutar(apuesta)
+    segundo = await registrar.ejecutar(replace(apuesta, id_partida=uuid.uuid4(), monto=400))
+    repetido = await registrar.ejecutar(apuesta)
+
+    assert (primero.apostado_hoy, segundo.apostado_hoy, repetido.apostado_hoy) == (1600, 2000, 2000)
+    assert segundo.saldo_regular == 500
+    criticos = {"alerta_limite", "bloqueo_limite"}
+    assert [ev.tipo_evento for ev in e.auditoria.eventos if ev.tipo_evento in criticos] == [
+        "alerta_limite",
+        "bloqueo_limite",
+    ]
+    with pytest.raises(ErrorReglaNegocio, match="límite diario"):
+        await registrar.ejecutar(replace(apuesta, id_partida=uuid.uuid4(), monto=50))
 
 
 # ------------------------------------------------------------------ CP-01 / CP-02 registro
@@ -202,6 +230,27 @@ async def test_reintento_que_no_coincide_rechaza_la_cuenta(e: Entorno) -> None:
     await ReintentarVerificaciones(e.d, e.identidad).ejecutar()
 
     assert e.usuario().estado_cuenta is EstadoCuenta.RECHAZADA
+
+
+async def test_reintento_bloquea_la_cuenta_antes_de_verificarla(
+    e: Entorno, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e.identidad.caido = True
+    await e.registrar().ejecutar(ANA)
+    e.identidad.caido = False
+    bloqueos: list[bool] = []
+    original = RepoUsuarios.por_id
+
+    async def por_id(
+        self: RepoUsuarios, id_usuario: uuid.UUID, *, bloquear: bool = False
+    ) -> Usuario | None:
+        bloqueos.append(bloquear)
+        return await original(self, id_usuario, bloquear=bloquear)
+
+    monkeypatch.setattr(RepoUsuarios, "por_id", por_id)
+
+    assert await ReintentarVerificaciones(e.d, e.identidad).ejecutar() == 1
+    assert bloqueos == [True]
 
 
 async def test_reintento_sin_respuesta_no_cambia_nada(e: Entorno) -> None:

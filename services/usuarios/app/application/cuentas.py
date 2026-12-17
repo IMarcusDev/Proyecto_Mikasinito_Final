@@ -293,7 +293,8 @@ class ReintentarVerificaciones:
 
     async def _procesar(self, id_usuario: UUID) -> int:
         async with self._d.unidad() as uow:
-            usuario = await uow.usuarios.por_id(id_usuario)
+            # Cada proceso del servicio ejecuta este reintento; el bloqueo evita repetirlo.
+            usuario = await uow.usuarios.por_id(id_usuario, bloquear=True)
             if usuario is None or usuario.estado_cuenta is not EstadoCuenta.PENDIENTE_VERIFICACION:
                 return 0
             persona = await uow.personas.por_id(usuario.id_persona)
