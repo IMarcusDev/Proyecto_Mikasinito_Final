@@ -8,6 +8,9 @@ COPY . .
 RUN npm run build-only
 
 FROM nginx/nginx-unprivileged:1.30-alpine3.24 AS ejecucion
+USER root
+RUN apk upgrade --no-cache
+USER 101
 COPY --chown=nginx:nginx nginx.conf /etc/nginx/conf.d/default.conf
 COPY --from=construccion --chown=nginx:nginx /app/dist /usr/share/nginx/html
 EXPOSE 8080

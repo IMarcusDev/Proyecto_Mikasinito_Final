@@ -3,7 +3,7 @@
 # la de ejecución copia solo el venv y el código, y corre con un usuario sin privilegios.
 ARG PYTHON_VERSION=3.12
 
-FROM python:${PYTHON_VERSION}-slim AS construccion
+FROM python:${PYTHON_VERSION}-alpine3.24 AS construccion
 ENV PIP_NO_CACHE_DIR=1 PIP_DISABLE_PIP_VERSION_CHECK=1
 WORKDIR /construccion
 COPY pyproject.toml .
@@ -11,12 +11,12 @@ RUN python -m venv /opt/venv \
  && python -c "import tomllib; print('\n'.join(tomllib.load(open('pyproject.toml','rb'))['project']['dependencies']))" > requisitos.txt \
  && /opt/venv/bin/pip install -r requisitos.txt
 
-FROM python:${PYTHON_VERSION}-slim AS ejecucion
+FROM python:${PYTHON_VERSION}-alpine3.24 AS ejecucion
 ENV PATH="/opt/venv/bin:${PATH}" \
     PYTHONDONTWRITEBYTECODE=1 \
     PYTHONUNBUFFERED=1 \
     PUERTO=8000
-RUN groupadd --system app && useradd --system --gid app --home-dir /srv --no-create-home app
+RUN apk upgrade --no-cache && addgroup -S app && adduser -S -D -H -h /srv -G app app
 WORKDIR /srv
 COPY --from=construccion /opt/venv /opt/venv
 COPY --chown=app:app --chmod=755 docker-entrypoint.sh ./
