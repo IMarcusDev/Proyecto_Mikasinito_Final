@@ -1,7 +1,7 @@
 # Prueba final (PR de test hacia main) y entrega continua (push a main).
 #   PR → regresión completa + build de todas las imágenes + escaneo Trivy.
 #   push → publicación en GHCR, tag y GitHub Release.
-#   ejecución manual → despliegue de la versión publicada al entorno "produccion".
+#   ejecución manual desde main → despliegue de la versión publicada al entorno "produccion".
 name: cd-main
 
 on:
@@ -12,7 +12,7 @@ on:
   workflow_dispatch:
     inputs:
       etiqueta:
-        description: Versión publicada autorizada para despliegue
+        description: Etiqueta de la versión publicada que se autoriza desplegar
         required: true
         type: string
 
@@ -124,12 +124,11 @@ jobs:
           cache-from: type=gha,scope=${{ matrix.imagen.ruta }}
           cache-to: type=gha,mode=max,scope=${{ matrix.imagen.ruta }}
 
-      - name: Trivy (sin vulnerabilidades críticas)
+      - name: Trivy (vulnerabilidades altas y críticas)
         uses: aquasecurity/trivy-action@ed142fd0673e97e23eac54620cfb913e5ce36c25 # v0.36.0
         with:
           image-ref: ${{ env.NOMBRE }}:sha-${{ github.sha }}
-          severity: CRITICAL
-          ignore-unfixed: true
+          severity: HIGH,CRITICAL
           exit-code: "1"
 
       - name: Iniciar sesión en GHCR
@@ -219,6 +218,8 @@ jobs:
     env:
       VERSION: ${{ needs.catalogo.outputs.version }}
       REGISTRO: ghcr.io/${{ needs.catalogo.outputs.propietario }}
+      SMTP_HOST: mailpit
+      SMTP_PUERTO: "1025"
     steps:
       - uses: actions/checkout@v4
       - uses: actions/setup-python@v5
@@ -272,8 +273,10 @@ jobs:
             sleep 3
           done
           grep -q '"estado":"ok"' salud.json
-          curl -fsk https://localhost/ -o /dev/null
-          # Desde la I1: registro, inicio de sesión, compra y una partida (tests/api/humo_produccion).
+          mailpit="$(docker compose -f docker-compose.prod.yml ps -q mailpit)"
+          ip="$(docker inspect --format '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$mailpit")"
+          [[ -n "$ip" ]]
+          URL_MAILPIT="http://$ip:8025" python -m tests.api.humo_entrega
 
       - name: Resumen del despliegue
         if: always()
