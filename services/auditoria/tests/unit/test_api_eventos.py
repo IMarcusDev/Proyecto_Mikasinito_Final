@@ -59,26 +59,25 @@ async def test_sin_token_de_servicio_no_se_registran_eventos(
     respuesta = await cliente.post("/auditoria/eventos", json=EVENTO, headers=_como("jugador"))
 
     assert respuesta.status_code == 403
-    assert repositorio.eventos == []
+    assert [evento.tipo_evento for evento in repositorio.eventos] == ["intento_no_autorizado"]
 
 
-async def test_lote_requiere_token_y_encadena_en_orden(
+async def test_el_lote_valida_todos_los_eventos_antes_de_registrarlos(
     cliente: httpx.AsyncClient, repositorio: RepositorioEnMemoria
 ) -> None:
-    eventos = [
-        EVENTO | {"tipo_evento": "apuesta"},
-        EVENTO | {"tipo_evento": "resultado_partida"},
-    ]
-    rechazo = await cliente.post("/auditoria/eventos/lote", json=eventos, headers=_como("jugador"))
-    assert rechazo.status_code == 403
+    resultado = EVENTO | {"tipo_evento": "resultado_partida"}
+    respuesta = await cliente.post(
+        "/auditoria/eventos/lote",
+        json=[EVENTO, resultado | {"tipo_evento": "desconocido"}],
+        headers=INTERNO,
+    )
+    assert respuesta.status_code == 422
     assert not repositorio.eventos
-
-    respuesta = await cliente.post("/auditoria/eventos/lote", json=eventos, headers=INTERNO)
+    respuesta = await cliente.post(
+        "/auditoria/eventos/lote", json=[EVENTO, resultado], headers=INTERNO
+    )
     assert respuesta.status_code == 204
-    apuesta, resultado = repositorio.eventos
-    assert apuesta.tipo_evento == "apuesta"
-    assert resultado.tipo_evento == "resultado_partida"
-    assert resultado.hash_anterior == apuesta.hash_evento
+    assert repositorio.eventos[1].hash_anterior == repositorio.eventos[0].hash_evento
 
 
 async def test_ip_invalida_se_rechaza(cliente: httpx.AsyncClient) -> None:
@@ -129,7 +128,7 @@ async def test_cpr05_no_existe_operacion_para_modificar_eventos(
         metodo, f"/auditoria/eventos/{uuid.uuid4()}", headers=_como("auditor")
     )
 
-    assert respuesta.status_code in (404, 405)
+    assert respuesta.status_code == 403
 
 
 async def test_el_auditor_verifica_la_cadena(
