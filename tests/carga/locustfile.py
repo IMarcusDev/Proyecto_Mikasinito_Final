@@ -2,6 +2,7 @@
 
 import json
 import logging
+import os
 from collections import deque
 from uuid import uuid4
 
@@ -12,6 +13,8 @@ from tests.carga.preparar import ARCHIVO, PARTIDAS, USUARIOS
 
 RUTA = "/api/juegos/apuestas"
 UMBRAL_P95_MS = 2000
+# En CI el p95 solo se informa: el runner comparte sus núcleos con todo el stack.
+EXIGIR_P95 = os.environ.get("CP_R01_EXIGIR_P95", "1") != "0"
 registro = logging.getLogger(__name__)
 jugadores = deque(json.loads(ARCHIVO.read_text(encoding="utf-8")))
 
@@ -53,19 +56,27 @@ def comprobar_kpi(environment, **_kwargs) -> None:
     estadisticas = environment.stats.get(RUTA, "POST")
     p95 = estadisticas.get_response_time_percentile(0.95)
     esperadas = USUARIOS * PARTIDAS
+    p95_excedido = p95 > UMBRAL_P95_MS
     incumple = (
         estadisticas.num_requests != esperadas
         or estadisticas.num_failures > 0
-        or p95 > UMBRAL_P95_MS
+        or (EXIGIR_P95 and p95_excedido)
     )
     informar = registro.error if incumple else registro.info
     informar(
-        "CP-R01: %d/%d apuestas, %d fallos, p95=%d ms (máximo %d ms).",
+        "CP-R01: %d/%d apuestas, %d fallos, p95=%d ms (máximo %d ms%s).",
         estadisticas.num_requests,
         esperadas,
         estadisticas.num_failures,
         p95,
         UMBRAL_P95_MS,
+        "" if EXIGIR_P95 else ", informativo",
     )
+    if p95_excedido and not EXIGIR_P95 and os.environ.get("GITHUB_ACTIONS") == "true":
+        print(
+            f"::warning title=CP-R01::p95 de {p95:.0f} ms por encima de "
+            f"{UMBRAL_P95_MS} ms. KPI-08 sigue abierto.",
+            flush=True,
+        )
     if incumple:
         environment.process_exit_code = 1

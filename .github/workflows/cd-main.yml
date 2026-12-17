@@ -74,6 +74,9 @@ jobs:
           python scripts/generar_secretos.py
           docker compose -f docker-compose.test.yml --profile monitoreo up -d --build --wait
       - name: Ejecutar CP-R01
+        env:
+          # Bloquean las 1.000 apuestas y los 0 fallos. El p95 se informa como aviso.
+          CP_R01_EXIGIR_P95: "0"
         run: |
           python -m tests.carga.preparar
           python -m locust -f tests/carga/locustfile.py --headless -u 50 -r 50 -t 60s --host http://localhost:8000 --csv reportes/carga --only-summary
