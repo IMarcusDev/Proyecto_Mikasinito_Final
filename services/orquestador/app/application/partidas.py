@@ -3,6 +3,7 @@
 import asyncio
 import json
 import logging
+from contextlib import suppress
 from datetime import UTC, datetime, timedelta
 from uuid import UUID, uuid4
 
@@ -208,36 +209,28 @@ async def _avanzar(db: AsyncSession, partida: Partida, usuario: UUID) -> None:
                 _terminar(partida, "anulada")
             else:
                 partida.saldo_final = saldo.model_dump()
-                partida.fase_saga = "sorteo"
+                # La partida ya existe y repetir el débito conserva su idempotencia.
+                await _sortear(db, partida, usuario)
         case "sorteo":
+            await _sortear(db, partida, usuario)
+        case "auditar_lote" | "auditar_resultado":
+            datos = {
+                "resultado": json.loads(partida.resultado or "[]"),
+                "premio": partida.monto_premio,
+            }
             try:
-                await juegos_http.auditar("apuesta", usuario, pid, ip, {"monto": monto})
-                resultado = await _resolver(db, partida)
-                serializado = json.dumps(resultado.resultado, ensure_ascii=False)
-                if len(serializado) > 200:
-                    raise ErrorServicioExterno("El resultado supera el tamaño admitido.")
+                if partida.fase_saga == "auditar_lote":
+                    await juegos_http.auditar_apuesta_y_resultado(usuario, pid, ip, monto, datos)
+                else:
+                    # Una partida pendiente de la versión anterior ya auditó la apuesta.
+                    await juegos_http.auditar("resultado_partida", usuario, pid, ip, datos)
             except ErrorServicioExterno:
                 partida.fase_saga = "compensacion"
             else:
-                partida.resultado = serializado
-                partida.monto_premio = resultado.premio
-                partida.fase_saga = "auditar_resultado"
-        case "auditar_resultado":
-            try:
-                await juegos_http.auditar(
-                    "resultado_partida",
-                    usuario,
-                    pid,
-                    ip,
-                    {
-                        "resultado": json.loads(partida.resultado or "[]"),
-                        "premio": partida.monto_premio,
-                    },
-                )
-            except ErrorServicioExterno:
-                partida.fase_saga = "compensacion"
-            else:
-                partida.fase_saga = "liquidacion"
+                if partida.monto_premio:
+                    partida.fase_saga = "liquidacion"
+                else:
+                    _terminar(partida, "cerrada")
         case "liquidacion":
             if partida.monto_premio:
                 try:
@@ -268,20 +261,43 @@ def _terminar(partida: Partida, estado: str) -> None:
     partida.fecha_cierre = datetime.now(UTC)
 
 
+async def _sortear(db: AsyncSession, partida: Partida, usuario: UUID) -> None:
+    try:
+        resultado = await _resolver(db, partida)
+        serializado = json.dumps(resultado.resultado, ensure_ascii=False)
+        if len(serializado) > 200:
+            raise ErrorServicioExterno("El resultado supera el tamaño admitido.")
+    except ErrorServicioExterno:
+        partida.fase_saga = "compensacion"
+        with suppress(ErrorServicioExterno):
+            await juegos_http.auditar(
+                "apuesta",
+                usuario,
+                partida.id_partida,
+                partida.ip_origen,
+                {"monto": partida.monto_apostado},
+            )
+    else:
+        partida.resultado = serializado
+        partida.monto_premio = resultado.premio
+        partida.fase_saga = "auditar_lote"
+
+
 async def _resolver(db: AsyncSession, partida: Partida) -> juegos_http.ResultadoJuego:
-    config, juego = (
+    filas = (
         await db.execute(
-            select(ConfiguracionJuego, Juego)
+            select(ConfiguracionJuego, Juego, ReglaPago)
             .join(Juego)
+            .outerjoin(ReglaPago, ReglaPago.id_configuracion == ConfiguracionJuego.id_configuracion)
             .where(
                 ConfiguracionJuego.id_configuracion == partida.id_configuracion,
             )
         )
-    ).one()
-    tabla = await db.scalars(
-        select(ReglaPago).where(ReglaPago.id_configuracion == config.id_configuracion)
-    )
-    pagos = {regla.combinacion: int(regla.multiplicador) for regla in tabla}
+    ).all()
+    if not filas:
+        raise ErrorServicioExterno("No se encontró la configuración de la partida.")
+    config, juego, _ = filas[0]
+    pagos = {regla.combinacion: int(regla.multiplicador) for _, _, regla in filas if regla}
     return await juegos_http.resolver(
         juego.ruta_servicio,
         partida.monto_apostado,
