@@ -48,6 +48,7 @@ from tests.dobles import (
     HasherSimple,
     IdentidadSimulada,
     Reloj,
+    RepoUsuarios,
     TotpSimple,
 )
 
@@ -229,6 +230,27 @@ async def test_reintento_que_no_coincide_rechaza_la_cuenta(e: Entorno) -> None:
     await ReintentarVerificaciones(e.d, e.identidad).ejecutar()
 
     assert e.usuario().estado_cuenta is EstadoCuenta.RECHAZADA
+
+
+async def test_reintento_bloquea_la_cuenta_antes_de_verificarla(
+    e: Entorno, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    e.identidad.caido = True
+    await e.registrar().ejecutar(ANA)
+    e.identidad.caido = False
+    bloqueos: list[bool] = []
+    original = RepoUsuarios.por_id
+
+    async def por_id(
+        self: RepoUsuarios, id_usuario: uuid.UUID, *, bloquear: bool = False
+    ) -> Usuario | None:
+        bloqueos.append(bloquear)
+        return await original(self, id_usuario, bloquear=bloquear)
+
+    monkeypatch.setattr(RepoUsuarios, "por_id", por_id)
+
+    assert await ReintentarVerificaciones(e.d, e.identidad).ejecutar() == 1
+    assert bloqueos == [True]
 
 
 async def test_reintento_sin_respuesta_no_cambia_nada(e: Entorno) -> None:

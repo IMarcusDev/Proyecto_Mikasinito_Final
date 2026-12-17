@@ -122,8 +122,8 @@ class RepositorioUsuariosSql(_Repo):
     async def por_correo(self, correo: str, *, bloquear: bool = False) -> Usuario | None:
         return await self._uno(m.UsuarioModelo.correo == correo, bloquear)
 
-    async def por_id(self, id_usuario: UUID) -> Usuario | None:
-        return await self._uno(m.UsuarioModelo.id_usuario == id_usuario)
+    async def por_id(self, id_usuario: UUID, *, bloquear: bool = False) -> Usuario | None:
+        return await self._uno(m.UsuarioModelo.id_usuario == id_usuario, bloquear)
 
     async def estado_para_jugar(
         self, id_usuario: UUID, ahora: datetime

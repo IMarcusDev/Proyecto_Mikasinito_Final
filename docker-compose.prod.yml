@@ -92,6 +92,8 @@ services:
       SMTP_HOST: ${SMTP_HOST:-mailpit}
       SMTP_PUERTO: ${SMTP_PUERTO:-1025}
       CORREO_REMITENTE: ${CORREO_REMITENTE:-no-responder@casino-virtual.local}
+      # CP-R01: dos procesos; 2 x (10 + 5) conexiones caben en el límite de 40 del rol.
+      WEB_CONCURRENCY: "2"
     depends_on:
       bd_usuarios: { condition: service_healthy }
 
@@ -104,6 +106,10 @@ services:
       URL_BD_MIGRACION: postgresql+asyncpg://migrador_orquestador:${CLAVE_MIGRADOR_ORQUESTADOR}@bd_juegos:5432/bd_juegos
       URL_MS_USUARIOS: http://ms-usuarios:8001
       URL_MS_AUDITORIA: http://ms-auditoria:8006
+      # CP-R01: dos procesos; 2 x (15 + 4) conexiones caben en el límite de 40 del rol.
+      WEB_CONCURRENCY: "2"
+      TAMANO_POOL: "15"
+      MAX_DESBORDE_POOL: "4"
     depends_on:
       bd_juegos: { condition: service_healthy }
 
