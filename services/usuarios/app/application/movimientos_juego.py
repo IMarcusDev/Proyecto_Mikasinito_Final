@@ -11,7 +11,7 @@ from app.application.puertos import (
     Reloj,
     Transaccion,
 )
-from app.domain.billetera import TipoFicha, TipoTransaccion
+from app.domain.billetera import TipoFicha, TipoTransaccion, inicio_del_dia_ecuador
 from app.domain.cuenta import EstadoCuenta
 from app.domain.errores import ErrorConflicto, ErrorReglaNegocio
 
@@ -54,8 +54,10 @@ class RegistrarMovimientoJuego:
             transacciones = await uow.transacciones.de_partida(m.id_partida)
             if any(t.id_billetera != billetera.id_billetera for t in transacciones):
                 raise ErrorConflicto("La partida pertenece a otra billetera.")
-            estado = await uow.limites.estado_apuestas(m.id_usuario, billetera.id_billetera, ahora)
-            apostado, limite = estado.apostado, estado.limite
+            limite = (await uow.limites.consultar(m.id_usuario, "apuesta_diaria", ahora)).vigente
+            apostado = await uow.transacciones.sumar_apuestas_regulares_desde(
+                billetera.id_billetera, inicio_del_dia_ecuador(ahora)
+            )
             repetidas = [t for t in transacciones if t.tipo_transaccion == m.tipo]
             if repetidas:
                 if sum(t.monto_fichas for t in repetidas) != m.monto:
@@ -65,16 +67,12 @@ class RegistrarMovimientoJuego:
                 )
 
             if m.tipo is TipoTransaccion.APUESTA:
-                if estado.estado_cuenta is not EstadoCuenta.ACTIVA:
+                estado, en_pausa = await uow.usuarios.estado_para_jugar(m.id_usuario, ahora)
+                if estado is not EstadoCuenta.ACTIVA:
                     raise ErrorReglaNegocio("Solo una cuenta activa puede jugar.", regla="RN-04")
-                if estado.en_pausa:
-                    raise ErrorReglaNegocio("Tu cuenta está en pausa.", regla="RN-13")
-                if apostado + m.monto > limite:
+                if en_pausa:
                     raise ErrorReglaNegocio(
-                        "La apuesta supera tu límite diario. "
-                        "El límite se reinicia a las 00:00 de Ecuador.",
-                        codigo="LIMITE_APUESTAS",
-                        regla="RN-11",
+                        "Tu cuenta está en pausa.", codigo="CUENTA_EN_PAUSA", regla="RN-13"
                     )
                 if m.monto > billetera.saldo_regular + billetera.saldo_promocional:
                     raise ErrorReglaNegocio(
@@ -84,15 +82,23 @@ class RegistrarMovimientoJuego:
                     )
                 promo = min(m.monto, billetera.saldo_promocional)
                 signo = -1
-                nuevo_consumo = apostado + m.monto
+                nuevo_consumo = apostado + m.monto - promo
+                if apostado >= limite or nuevo_consumo > limite:
+                    raise ErrorReglaNegocio(
+                        "Alcanzaste el límite diario o la apuesta lo supera. "
+                        "El límite se reinicia a las 00:00 de Ecuador.",
+                        codigo="LIMITE_APUESTAS",
+                        regla="RN-11",
+                    )
                 for porcentaje, accion, evento in (
                     (80, "alerta", "alerta_limite"),
                     (100, "bloqueo", "bloqueo_limite"),
                 ):
                     if apostado * 100 < limite * porcentaje <= nuevo_consumo * 100:
-                        await uow.limites.registrar_alerta(
-                            estado.id_limite, porcentaje, accion, ahora
+                        id_limite, _ = await uow.limites.limite_con_alertas(
+                            m.id_usuario, "apuesta_diaria", ahora
                         )
+                        await uow.limites.registrar_alerta(id_limite, porcentaje, accion, ahora)
                         await self._auditoria.publicar(
                             EventoAuditoria(
                                 evento,
