@@ -43,8 +43,9 @@ def _bd() -> MagicMock:
     return db
 
 
+@pytest.mark.parametrize("precargada", [False, True])
 async def test_cierra_con_premio_tras_persistir_resultado(
-    partida: Partida, monkeypatch: pytest.MonkeyPatch
+    partida: Partida, monkeypatch: pytest.MonkeyPatch, precargada: bool
 ) -> None:
     db = _bd()
     usuario = uuid4()
@@ -57,18 +58,18 @@ async def test_cierra_con_premio_tras_persistir_resultado(
     monkeypatch.setattr(juegos_http, "movimiento", movimiento)
     monkeypatch.setattr(juegos_http, "auditar_apuesta_y_resultado", auditar_lote)
     monkeypatch.setattr(juegos_http, "resolver", resolver)
+    config = ConfiguracionJuego(apuesta_minima=10, apuesta_maxima=500, version_config=1)
+    juego = Juego(ruta_servicio="http://juego-prueba:8010")
     db.execute.return_value.all.return_value = [
-        (
-            ConfiguracionJuego(apuesta_minima=10, apuesta_maxima=500, version_config=1),
-            Juego(ruta_servicio="http://juego-prueba:8010"),
-            ReglaPago(combinacion="7-7-7", multiplicador=50),
-        )
+        (config, juego, ReglaPago(combinacion="7-7-7", multiplicador=50))
     ]
 
-    await partidas._avanzar(db, partida, usuario)
+    datos = (config, juego, {"7-7-7": 50}) if precargada else None
+    await partidas._avanzar(db, partida, usuario, datos)
     assert partida.fase_saga == "auditar_lote"
     assert partida.resultado is not None
     auditar_lote.assert_not_awaited()
+    assert db.execute.await_count == int(not precargada)
     await partidas._avanzar(db, partida, usuario)
     assert partida.fase_saga == "liquidacion"
     db.scalars.return_value = MagicMock()
