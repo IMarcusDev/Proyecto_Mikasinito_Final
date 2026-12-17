@@ -161,6 +161,9 @@ class RepositorioPaquetes(Protocol):
 
 class RepositorioTransacciones(Protocol):
     async def agregar(self, transaccion: Transaccion) -> None: ...
+
+    async def de_partida(self, id_partida: UUID) -> list[Transaccion]: ...
+
     async def contar_compras_desde(self, id_billetera: UUID, desde: datetime) -> int: ...
     async def existe_bono_para_cedula(self, cedula_hash: str) -> bool: ...
     async def historial(
@@ -168,7 +171,24 @@ class RepositorioTransacciones(Protocol):
     ) -> PaginaMovimientos: ...
 
 
+@dataclass(frozen=True)
+class EstadoApuestas:
+    id_limite: UUID
+    limite: int
+    apostado: int
+    estado_cuenta: EstadoCuenta | None
+    en_pausa: bool
+
+
 class RepositorioLimites(Protocol):
+    async def estado_apuestas(
+        self, id_usuario: UUID, id_billetera: UUID, ahora: datetime
+    ) -> EstadoApuestas: ...
+
+    async def registrar_alerta(
+        self, id_limite: UUID, porcentaje: int, accion: str, ahora: datetime
+    ) -> None: ...
+
     async def limite_compras_diarias(self, id_usuario: UUID) -> int: ...
     async def en_pausa(self, id_usuario: UUID, ahora: datetime) -> bool: ...
 
