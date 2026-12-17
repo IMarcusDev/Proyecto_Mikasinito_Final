@@ -39,14 +39,19 @@ async def test_rn20_veinte_eventos_concurrentes_forman_una_cadena_integra(
 
     await asyncio.gather(
         *(
-            registrar.ejecutar(NuevoEvento("acceso_fallido", f"Intento {i}", "10.1.1.1", jugador))
+            registrar.ejecutar_lote(
+                [
+                    NuevoEvento("apuesta", f"Apuesta {i}", "10.1.1.1", jugador),
+                    NuevoEvento("resultado_partida", f"Resultado {i}", "10.1.1.1", jugador),
+                ]
+            )
             for i in range(20)
         )
     )
 
     resultado = await VerificarCadena(repositorio).ejecutar()
     assert resultado.integra, resultado
-    assert resultado.total_eventos >= 20
+    assert resultado.total_eventos >= 40
 
 
 @pytest.mark.parametrize(

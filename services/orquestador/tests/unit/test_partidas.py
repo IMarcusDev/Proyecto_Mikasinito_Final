@@ -52,22 +52,23 @@ async def test_cierra_con_premio_tras_persistir_resultado(
         saldo_regular=14_950, saldo_promocional=0, apostado_hoy=50, limite_apuestas=2000
     )
     movimiento = AsyncMock(return_value=saldo)
-    auditar = AsyncMock()
+    auditar_lote = AsyncMock()
     resolver = AsyncMock(return_value=juegos_http.ResultadoJuego(resultado=["7"] * 3, premio=2500))
     monkeypatch.setattr(juegos_http, "movimiento", movimiento)
-    monkeypatch.setattr(juegos_http, "auditar", auditar)
+    monkeypatch.setattr(juegos_http, "auditar_apuesta_y_resultado", auditar_lote)
     monkeypatch.setattr(juegos_http, "resolver", resolver)
-    db.execute.return_value.one.return_value = (
-        ConfiguracionJuego(apuesta_minima=10, apuesta_maxima=500, version_config=1),
-        Juego(ruta_servicio="http://juego-prueba:8010"),
-    )
-    db.scalars.return_value = [ReglaPago(combinacion="7-7-7", multiplicador=50)]
+    db.execute.return_value.all.return_value = [
+        (
+            ConfiguracionJuego(apuesta_minima=10, apuesta_maxima=500, version_config=1),
+            Juego(ruta_servicio="http://juego-prueba:8010"),
+            ReglaPago(combinacion="7-7-7", multiplicador=50),
+        )
+    ]
 
     await partidas._avanzar(db, partida, usuario)
-    assert partida.fase_saga == "sorteo"
-    await partidas._avanzar(db, partida, usuario)
-    assert partida.fase_saga == "auditar_resultado"
+    assert partida.fase_saga == "auditar_lote"
     assert partida.resultado is not None
+    auditar_lote.assert_not_awaited()
     await partidas._avanzar(db, partida, usuario)
     assert partida.fase_saga == "liquidacion"
     db.scalars.return_value = MagicMock()
@@ -79,7 +80,45 @@ async def test_cierra_con_premio_tras_persistir_resultado(
     assert partida.estado_partida == "cerrada"
     movimiento.assert_awaited_with(usuario, partida.id_partida, "premio", 2500, "127.0.0.1")
     resolver.assert_awaited_once_with("http://juego-prueba:8010", 50, 10, 500, 1, {"7-7-7": 50})
-    assert [args.args[0] for args in auditar.await_args_list] == ["apuesta", "resultado_partida"]
+    auditar_lote.assert_awaited_once_with(
+        usuario, partida.id_partida, "127.0.0.1", 50, {"resultado": ["7"] * 3, "premio": 2500}
+    )
+
+
+async def test_cierra_sin_premio_tras_auditar_ambos_eventos(
+    partida: Partida, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auditar_lote = AsyncMock()
+    monkeypatch.setattr(juegos_http, "auditar_apuesta_y_resultado", auditar_lote)
+    partida.fase_saga = "auditar_lote"
+    partida.resultado = '["7", "J", "A"]'
+    db = _bd()
+
+    await partidas._avanzar(db, partida, uuid4())
+
+    assert partida.estado_partida == "cerrada"
+    auditar_lote.assert_awaited_once()
+    db.scalars.assert_not_awaited()
+
+
+async def test_reintenta_el_resultado_de_una_partida_de_la_version_anterior(
+    partida: Partida, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    auditar = AsyncMock()
+    monkeypatch.setattr(juegos_http, "auditar", auditar)
+    partida.fase_saga = "auditar_resultado"
+    usuario = uuid4()
+
+    await partidas._avanzar(_bd(), partida, usuario)
+
+    auditar.assert_awaited_once_with(
+        "resultado_partida",
+        usuario,
+        partida.id_partida,
+        "127.0.0.1",
+        {"resultado": [], "premio": 0},
+    )
+    assert partida.estado_partida == "cerrada"
 
 
 async def test_fallo_de_juego_devuelve_apuesta(
