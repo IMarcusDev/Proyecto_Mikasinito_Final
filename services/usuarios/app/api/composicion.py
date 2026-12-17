@@ -99,7 +99,7 @@ async def obtener_auditoria() -> PublicadorAuditoria:
     return PublicadorAuditoriaHttp(obtener_cliente_http(), obtener_configuracion().url_ms_auditoria)
 
 
-def ip_de(solicitud: Request) -> str:
+async def ip_de(solicitud: Request) -> str:
     """IP del cliente (uvicorn aplica el X-Forwarded-For que fija el gateway)."""
     # Valor de auditoría cuando la solicitud no tiene dirección de cliente.
     return solicitud.client.host if solicitud.client else "0.0.0.0"  # noqa: S104  # nosec B104

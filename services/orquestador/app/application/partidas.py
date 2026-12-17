@@ -8,10 +8,9 @@ from datetime import UTC, datetime, timedelta
 from typing import Literal
 from uuid import UUID, uuid4
 
-from sqlalchemy import and_, or_, select
+from sqlalchemy import func, or_, select
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
-from sqlalchemy.sql.elements import ColumnElement
 
 from app.domain.errores import (
     ErrorConflicto,
@@ -30,18 +29,26 @@ from app.infrastructure.modelos import (
     SesionJuego,
 )
 
-DURACION = timedelta(minutes=120)
 _registro = logging.getLogger(__name__)
 type ConfiguracionPartida = tuple[ConfiguracionJuego, Juego, dict[str, int]]
 
 
-def _cerrar_sesion(sesion: SesionJuego, ahora: datetime, estado: str) -> None:
-    sesion.fecha_fin = min(ahora, sesion.fecha_inicio + DURACION)
+def _cerrar_sesion(sesion: SesionJuego, ahora: datetime, estado: str, duracion: timedelta) -> None:
+    sesion.fecha_fin = min(ahora, sesion.fecha_inicio + duracion)
     sesion.minutos_jugados = int((sesion.fecha_fin - sesion.fecha_inicio) // timedelta(minutes=1))
     sesion.estado_sesion = estado
 
 
-async def iniciar_sesion(db: AsyncSession, usuario: UUID) -> SesionJuego:
+async def _auditar_tiempo(sesion: SesionJuego, evento: str) -> None:
+    await juegos_http.registrar_evento(
+        evento,
+        sesion.id_usuario,
+        "127.0.0.1",
+        {"id_sesion": str(sesion.id_sesion), "tipo": "tiempo_sesion"},
+    )
+
+
+async def iniciar_sesion(db: AsyncSession, usuario: UUID, duracion: timedelta) -> SesionJuego:
     async with db.begin():
         ahora = datetime.now(UTC)
         consulta = select(SesionJuego).where(
@@ -49,10 +56,11 @@ async def iniciar_sesion(db: AsyncSession, usuario: UUID) -> SesionJuego:
             SesionJuego.estado_sesion == "abierta",
         )
         actual = await db.scalar(consulta.with_for_update())
-        if actual and ahora < actual.fecha_inicio + DURACION:
+        if actual and ahora < actual.fecha_inicio + duracion:
             return actual
         if actual:
-            _cerrar_sesion(actual, ahora, "cerrada_limite")
+            await _auditar_tiempo(actual, "bloqueo_limite")
+            _cerrar_sesion(actual, ahora, "cerrada_limite", duracion)
             await db.flush()
         await db.execute(
             insert(SesionJuego)
@@ -83,47 +91,63 @@ async def _buscar_sesion(db: AsyncSession, usuario: UUID, id_sesion: UUID) -> Se
 
 
 async def cerrar_sesion(db: AsyncSession, usuario: UUID, id_sesion: UUID) -> None:
+    duracion = timedelta(minutes=(await juegos_http.limites_sesion(usuario)).minutos)
     async with db.begin():
         sesion = await _buscar_sesion(db, usuario, id_sesion)
         if sesion.estado_sesion == "abierta":
             ahora = datetime.now(UTC)
             estado = (
-                "cerrada_limite" if ahora >= sesion.fecha_inicio + DURACION else "cerrada_jugador"
+                "cerrada_limite" if ahora >= sesion.fecha_inicio + duracion else "cerrada_jugador"
             )
-            _cerrar_sesion(sesion, ahora, estado)
+            if estado == "cerrada_limite":
+                await _auditar_tiempo(sesion, "bloqueo_limite")
+            _cerrar_sesion(sesion, ahora, estado, duracion)
 
 
 async def _juego_vigente(db: AsyncSession, id_juego: UUID, ahora: datetime) -> ConfiguracionPartida:
-    configuracion = await _leer_configuracion(
-        db,
-        and_(
-            Juego.id_juego == id_juego,
-            Juego.habilitado,
-            ConfiguracionJuego.vigente,
-            ConfiguracionJuego.fecha_vigencia <= ahora,
-        ),
-    )
-    if configuracion is None:
-        raise ErrorNoEncontrado("El juego no está habilitado.", codigo="JUEGO_NO_DISPONIBLE")
-    return configuracion
-
-
-async def _leer_configuracion(
-    db: AsyncSession, filtro: ColumnElement[bool]
-) -> ConfiguracionPartida | None:
     filas = (
         await db.execute(
             select(ConfiguracionJuego, Juego, ReglaPago)
             .join(Juego)
             .outerjoin(ReglaPago, ReglaPago.id_configuracion == ConfiguracionJuego.id_configuracion)
-            .where(filtro)
+            .where(
+                Juego.id_juego == id_juego,
+                Juego.habilitado,
+                ConfiguracionJuego.vigente,
+                ConfiguracionJuego.fecha_vigencia <= ahora,
+            )
         )
     ).all()
     if not filas:
-        return None
+        raise ErrorNoEncontrado("El juego no está habilitado.", codigo="JUEGO_NO_DISPONIBLE")
     config, juego, _ = filas[0]
-    pagos = {regla.combinacion: int(regla.multiplicador) for _, _, regla in filas if regla}
+    pagos = {
+        regla.combinacion: int(regla.multiplicador) for _, _, regla in filas if regla is not None
+    }
     return config, juego, pagos
+
+
+async def _serializar_apuesta_y_canje(db: AsyncSession, usuario: UUID) -> None:
+    clave = int.from_bytes(usuario.bytes[:8], byteorder="big", signed=True)
+    await db.execute(select(func.pg_advisory_xact_lock(clave)))
+
+
+async def canjear(
+    db: AsyncSession, usuario: UUID, id_canje: UUID, cantidad: int, ip: str
+) -> juegos_http.ComprobanteCanje:
+    async with db.begin():
+        await _serializar_apuesta_y_canje(db, usuario)
+        activa = await db.scalar(
+            select(Partida.id_partida)
+            .join(SesionJuego)
+            .where(SesionJuego.id_usuario == usuario, Partida.estado_partida == "en_curso")
+            .limit(1)
+        )
+        if activa is not None:
+            raise ErrorReglaNegocio(
+                "Termina tu partida antes de canjear fichas.", codigo="PARTIDA_EN_CURSO"
+            )
+        return await juegos_http.canjear(usuario, id_canje, cantidad, ip)
 
 
 async def registrar_apuesta(
@@ -139,11 +163,16 @@ async def registrar_apuesta(
     lineas = apuestas or [juegos_http.LineaApuesta(tipo="linea", seleccion="tirada", monto=monto)]
     configuracion: ConfiguracionPartida | None = None
     async with db.begin():
+        await _serializar_apuesta_y_canje(db, usuario)
         sesion = await _buscar_sesion(db, usuario, id_sesion)
         existente = await db.get(Partida, id_partida)
         if existente is None:
             ahora = datetime.now(UTC)
-            if sesion.estado_sesion != "abierta" or ahora >= sesion.fecha_inicio + DURACION:
+            # Durante los primeros 30 minutos la sesión no puede vencer por tiempo.
+            # La billetera sigue validando la pausa y el estado de cuenta antes del débito.
+            cerrada = sesion.estado_sesion != "abierta"
+            puede_vencer = ahora >= sesion.fecha_inicio + timedelta(minutes=30)
+            if cerrada or (puede_vencer and not await _vigente(sesion, usuario)):
                 raise ErrorReglaNegocio(
                     "La sesión de juego está cerrada.", codigo="SESION_CERRADA", regla="RN-11"
                 )
@@ -248,7 +277,7 @@ async def procesar(
                 break
             if partida.fase_saga == "esperar_accion":
                 sesion = await db.get(SesionJuego, partida.id_sesion)
-                if sesion is not None and _vigente(sesion):
+                if sesion is not None and await _vigente(sesion, usuario):
                     break
                 partida.fase_saga = "compensacion"
             await _avanzar(db, partida, usuario, configuracion)
@@ -263,8 +292,13 @@ async def procesar(
     return partida
 
 
-def _vigente(sesion: SesionJuego) -> bool:
-    return sesion.estado_sesion == "abierta" and datetime.now(UTC) < sesion.fecha_inicio + DURACION
+async def _vigente(sesion: SesionJuego, usuario: UUID) -> bool:
+    if sesion.estado_sesion != "abierta":
+        return False
+    limites = await juegos_http.limites_sesion(usuario)
+    return not limites.en_pausa and datetime.now(UTC) < sesion.fecha_inicio + timedelta(
+        minutes=limites.minutos
+    )
 
 
 async def consultar_partida(db: AsyncSession, usuario: UUID, id_partida: UUID) -> Partida:
@@ -325,7 +359,7 @@ async def actuar_blackjack(
         if not repetida:
             if partida.fase_saga != "esperar_accion" or partida.revision_mano != revision:
                 raise ErrorConflicto("La mano cambió. Consulta su estado antes de volver a jugar.")
-            if accion == "abandonar" or not _vigente(sesion):
+            if accion == "abandonar" or not await _vigente(sesion, usuario):
                 partida.fase_saga = "compensacion"
             else:
                 config, juego = await _configuracion(db, partida)
@@ -344,32 +378,48 @@ async def _avanzar(
 ) -> None:
     pid, monto, ip = partida.id_partida, partida.monto_apostado, partida.ip_origen
     match partida.fase_saga:
-        case "debito":
-            try:
-                saldo = await juegos_http.movimiento(usuario, pid, "apuesta", monto, ip)
-            except ErrorReglaNegocio as error:
-                partida.rechazo = {
-                    "mensaje": error.mensaje,
-                    "codigo": error.codigo,
-                    "regla": error.regla,
-                }
-                _terminar(partida, "anulada")
-            else:
+        case "debito" | "sorteo":
+            if partida.fase_saga == "debito":
+                try:
+                    saldo = await juegos_http.movimiento(usuario, pid, "apuesta", monto, ip)
+                except ErrorReglaNegocio as error:
+                    partida.rechazo = {
+                        "mensaje": error.mensaje,
+                        "codigo": error.codigo,
+                        "regla": error.regla,
+                    }
+                    _terminar(partida, "anulada")
+                    return
                 partida.saldo_final = saldo.model_dump()
-                # La partida ya existe y repetir el débito conserva su idempotencia.
-                await _sortear(db, partida, usuario, configuracion)
-        case "sorteo":
-            await _sortear(db, partida, usuario, configuracion)
-        case "auditar_lote" | "auditar_resultado":
+            # La partida ya está guardada y la billetera confirma el débito por id_partida.
+            # Si se revierte esta transacción, el siguiente intento reutiliza ese débito.
+            try:
+                resultado = await _resolver(db, partida, configuracion)
+                if isinstance(resultado, juegos_http.ResultadoBlackjack):
+                    await juegos_http.auditar("apuesta", usuario, pid, ip, {"monto": monto})
+                    _aplicar_mano(partida, resultado)
+                    return
+                serializado = json.dumps(resultado.resultado, ensure_ascii=False)
+                if len(serializado) > 200:
+                    raise ErrorServicioExterno("El resultado supera el tamaño admitido.")
+            except ErrorServicioExterno:
+                with suppress(ErrorServicioExterno):
+                    await juegos_http.auditar("apuesta", usuario, pid, ip, {"monto": monto})
+                partida.fase_saga = "compensacion"
+            else:
+                partida.resultado = serializado
+                partida.monto_premio = resultado.premio
+                partida.fase_saga = "auditar_en_lote"
+        # "auditar_lote" es el nombre que usaron I2 e I3 para la misma fase.
+        case "auditar_resultado" | "auditar_en_lote" | "auditar_lote":
             datos = {
                 "resultado": json.loads(partida.resultado or "[]"),
                 "premio": partida.monto_premio,
             }
             try:
-                if partida.fase_saga == "auditar_lote":
+                if partida.fase_saga in ("auditar_en_lote", "auditar_lote"):
                     await juegos_http.auditar_apuesta_y_resultado(usuario, pid, ip, monto, datos)
                 else:
-                    # La apuesta ya se auditó: blackjack o una partida de la versión anterior.
                     await juegos_http.auditar("resultado_partida", usuario, pid, ip, datos)
             except ErrorServicioExterno:
                 partida.fase_saga = "compensacion"
@@ -412,32 +462,6 @@ def _terminar(partida: Partida, estado: str) -> None:
     partida.estado_partida = estado
     partida.fase_saga = "terminada"
     partida.fecha_cierre = datetime.now(UTC)
-
-
-async def _sortear(
-    db: AsyncSession,
-    partida: Partida,
-    usuario: UUID,
-    configuracion: ConfiguracionPartida | None,
-) -> None:
-    pid, monto, ip = partida.id_partida, partida.monto_apostado, partida.ip_origen
-    try:
-        resultado = await _resolver(db, partida, configuracion)
-        if isinstance(resultado, juegos_http.ResultadoBlackjack):
-            await juegos_http.auditar("apuesta", usuario, pid, ip, {"monto": monto})
-            _aplicar_mano(partida, resultado)
-            return
-        serializado = json.dumps(resultado.resultado, ensure_ascii=False)
-        if len(serializado) > 200:
-            raise ErrorServicioExterno("El resultado supera el tamaño admitido.")
-    except ErrorServicioExterno:
-        partida.fase_saga = "compensacion"
-        with suppress(ErrorServicioExterno):
-            await juegos_http.auditar("apuesta", usuario, pid, ip, {"monto": monto})
-    else:
-        partida.resultado = serializado
-        partida.monto_premio = resultado.premio
-        partida.fase_saga = "auditar_lote"
 
 
 async def _configuracion(db: AsyncSession, partida: Partida) -> tuple[ConfiguracionJuego, Juego]:
@@ -494,14 +518,13 @@ async def _resolver(
     partida: Partida,
     configuracion: ConfiguracionPartida | None = None,
 ) -> juegos_http.ResultadoJuego | juegos_http.ResultadoBlackjack:
-    configuracion = configuracion or await _leer_configuracion(
-        db, ConfiguracionJuego.id_configuracion == partida.id_configuracion
-    )
     if configuracion is None:
-        raise ErrorServicioExterno("No se encontró la configuración de la partida.")
-    config, juego, pagos = configuracion
+        config, juego = await _configuracion(db, partida)
+    else:
+        config, juego, _ = configuracion
     if juego.tipo_juego == "cartas":
         return await _blackjack(db, partida, config, juego)
+    pagos = configuracion[2] if configuracion else await _pagos(db, config.id_configuracion)
     if juego.tipo_juego == "mesa":
         filas = await consultar_apuestas(db, partida.id_partida)
         resultado = await juegos_http.resolver(
@@ -539,6 +562,13 @@ async def _resolver(
     )
 
 
+async def _pagos(db: AsyncSession, id_configuracion: UUID) -> dict[str, int]:
+    tabla = await db.scalars(
+        select(ReglaPago).where(ReglaPago.id_configuracion == id_configuracion)
+    )
+    return {regla.combinacion: int(regla.multiplicador) for regla in tabla}
+
+
 async def consultar_apuestas(db: AsyncSession, id_partida: UUID) -> list[Apuesta]:
     return list(
         await db.scalars(
@@ -565,12 +595,29 @@ async def reconciliar_periodicamente() -> None:
                     select(SesionJuego)
                     .where(
                         SesionJuego.estado_sesion == "abierta",
-                        SesionJuego.fecha_inicio <= ahora - DURACION,
+                        SesionJuego.fecha_inicio <= ahora - timedelta(minutes=24),
                     )
                     .with_for_update(skip_locked=True)
                 )
                 for sesion in vencidas:
-                    _cerrar_sesion(sesion, ahora, "cerrada_limite")
+                    try:
+                        limites = await juegos_http.limites_sesion(sesion.id_usuario)
+                    except ErrorServicioExterno:
+                        continue
+                    duracion = timedelta(minutes=limites.minutos)
+                    try:
+                        if ahora >= sesion.fecha_inicio + duracion:
+                            await _auditar_tiempo(sesion, "bloqueo_limite")
+                            _cerrar_sesion(sesion, ahora, "cerrada_limite", duracion)
+                        elif (
+                            not sesion.aviso_tiempo
+                            and ahora >= sesion.fecha_inicio + duracion * 0.8
+                        ):
+                            await _auditar_tiempo(sesion, "alerta_limite")
+                            sesion.aviso_tiempo = True
+                    except ErrorServicioExterno:
+                        continue
+                await db.flush()
                 pendientes = (
                     await db.execute(
                         select(Partida.id_partida, SesionJuego.id_usuario)
@@ -581,7 +628,6 @@ async def reconciliar_periodicamente() -> None:
                             or_(
                                 Partida.fase_saga != "esperar_accion",
                                 SesionJuego.estado_sesion != "abierta",
-                                SesionJuego.fecha_inicio <= ahora - DURACION,
                             ),
                         )
                         .order_by(Partida.fecha_inicio)
