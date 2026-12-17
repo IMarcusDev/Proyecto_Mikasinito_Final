@@ -16,7 +16,6 @@ export class ErrorApi extends Error {
     readonly estadoHttp: number | null,
     readonly regla?: string,
     readonly idSolicitud?: string,
-    readonly detalles: { campo: string; mensaje: string }[] = [],
   ) {
     super(mensaje)
     this.name = 'ErrorApi'
@@ -30,12 +29,6 @@ export class ErrorApi extends Error {
 
 type ProveedorToken = () => string | null
 let proveedorToken: ProveedorToken = () => null
-let alExpirarSesion: () => void = () => undefined
-
-/** La sesión se entera de un 401 en una ruta protegida (token vencido o revocado). */
-export function configurarAlExpirarSesion(manejador: () => void): void {
-  alExpirarSesion = manejador
-}
 
 /** La store de sesión registra aquí cómo obtener el token (evita dependencias circulares). */
 export function configurarProveedorToken(proveedor: ProveedorToken): void {
@@ -71,8 +64,8 @@ export function normalizarError(error: unknown): ErrorApi {
     return new ErrorApi(codigo, mensaje, null, undefined, idSolicitud)
   }
   if (esCuerpoError(respuesta.data)) {
-    const { codigo, mensaje, regla, detalles } = respuesta.data
-    return new ErrorApi(codigo, mensaje, respuesta.status, regla, idSolicitud, detalles ?? [])
+    const { codigo, mensaje, regla } = respuesta.data
+    return new ErrorApi(codigo, mensaje, respuesta.status, regla, idSolicitud)
   }
   return new ErrorApi(
     `ERROR_HTTP_${respuesta.status}`,
@@ -95,19 +88,13 @@ function agregarCabeceras(config: InternalAxiosRequestConfig): InternalAxiosRequ
 export function crearClienteHttp(): AxiosInstance {
   const cliente = axios.create({
     baseURL: '/api',
-    // El registro puede esperar hasta 10 s al servicio de identidad (RF-02).
-    timeout: 20_000,
+    timeout: 10_000,
     headers: { Accept: 'application/json' },
   })
   cliente.interceptors.request.use(agregarCabeceras)
-  cliente.interceptors.response.use(undefined, (error: unknown) => {
-    const normalizado = normalizarError(error)
-    const tieneToken = error instanceof AxiosError && Boolean(error.config?.headers?.Authorization)
-    if (normalizado.estadoHttp === 401 && tieneToken) {
-      alExpirarSesion()
-    }
-    return Promise.reject(normalizado)
-  })
+  cliente.interceptors.response.use(undefined, (error: unknown) =>
+    Promise.reject(normalizarError(error)),
+  )
   return cliente
 }
 

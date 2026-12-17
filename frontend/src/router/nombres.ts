@@ -6,20 +6,10 @@ export const RUTAS = {
   estado: 'estado-sistema',
   accesoDenegado: 'acceso-denegado',
   noEncontrada: 'no-encontrada',
-  inicioSesion: 'inicio-sesion', // J01
-  registro: 'registro', // J02
-  verificacionCuenta: 'verificacion-cuenta', // J02b
-  lobby: 'lobby', // J03
-  billetera: 'billetera', // J04
-  canje: 'canje', // J04b
-  juegoResponsable: 'juego-responsable', // J05
-  limiteAlcanzado: 'limite-alcanzado', // J09
-  tragamonedas: 'tragamonedas', // J06
-  ruleta: 'ruleta', // J07
-  blackjack: 'blackjack', // J08
+  inicioSesion: 'inicio-sesion', // J01 (I1)
+  verificacionCuenta: 'verificacion-cuenta', // J02b (I1)
+  lobby: 'lobby', // J03 (I1)
   adminEstadisticas: 'admin-estadisticas', // A01 (I4)
-  adminUsuarios: 'admin-usuarios', // A02
-  adminJuegos: 'admin-juegos', // A03
   adminAuditoria: 'admin-auditoria', // A04 (I4)
 } as const
 
