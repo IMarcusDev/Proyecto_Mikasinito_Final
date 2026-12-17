@@ -45,7 +45,7 @@ async def obtener_sesion() -> AsyncIterator[AsyncSession]:
 
 
 async def obtener_sesion_apuesta() -> AsyncIterator[AsyncSession]:
-    """Reutiliza la conexión entre las transacciones confirmadas de la saga."""
+    """Reutiliza la conexión de la apuesta entre las transacciones de la saga."""
     async with (
         obtener_motor().connect() as conexion,
         obtener_fabrica_sesiones()(bind=conexion) as sesion,
