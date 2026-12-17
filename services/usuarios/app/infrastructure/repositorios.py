@@ -13,6 +13,7 @@ from sqlalchemy.sql.elements import ColumnElement
 from app.application.puertos import (
     Billetera,
     CodigoActivacion,
+    EstadoApuestas,
     PaginaMovimientos,
     Paquete,
     Persona,
@@ -27,7 +28,7 @@ from app.application.puertos import (
     Usuario,
 )
 from app.application.seguridad import Rol
-from app.domain.billetera import TipoFicha, TipoTransaccion
+from app.domain.billetera import TipoFicha, TipoTransaccion, inicio_del_dia_ecuador
 from app.domain.cuenta import EstadoCuenta
 from app.infrastructure import modelos as m
 
@@ -260,17 +261,6 @@ class RepositorioTransaccionesSql(_Repo):
         filas = await self._s.scalars(select(t).where(t.id_partida == id_partida))
         return [self._transaccion(fila) for fila in filas]
 
-    async def sumar_apuestas_desde(self, id_billetera: UUID, desde: datetime) -> int:
-        t = m.TransaccionModelo
-        total = await self._s.scalar(
-            select(func.sum(t.monto_fichas)).where(
-                t.id_billetera == id_billetera,
-                t.tipo_transaccion == TipoTransaccion.APUESTA,
-                t.fecha_transaccion >= desde,
-            )
-        )
-        return int(total or 0)
-
     async def contar_compras_desde(self, id_billetera: UUID, desde: datetime) -> int:
         t = m.TransaccionModelo
         total = await self._s.scalar(
@@ -310,16 +300,31 @@ class RepositorioTransaccionesSql(_Repo):
 
 
 class RepositorioLimitesSql(_Repo):
-    async def limite_apuestas(self, id_usuario: UUID, ahora: datetime) -> tuple[UUID, int]:
+    async def estado_apuestas(
+        self, id_usuario: UUID, id_billetera: UUID, ahora: datetime
+    ) -> EstadoApuestas:
+        """Lee el consumo después de que la unidad de trabajo bloquea la billetera."""
         p, lim = m.ParametroLimiteModelo, m.LimiteJuegoModelo
-        parametro = (
-            await self._s.scalars(select(p).where(p.tipo_limite == "apuesta_diaria"))
-        ).one()
-        limite = await self._s.scalar(
-            select(lim).where(
-                lim.id_parametro == parametro.id_parametro, lim.id_usuario == id_usuario
+        t, u = m.TransaccionModelo, m.UsuarioModelo
+        consumo = (
+            select(func.coalesce(func.sum(t.monto_fichas), 0))
+            .where(
+                t.id_billetera == id_billetera,
+                t.tipo_transaccion == TipoTransaccion.APUESTA,
+                t.fecha_transaccion >= inicio_del_dia_ecuador(ahora),
             )
+            .scalar_subquery()
         )
+        estado = select(u.estado_cuenta).where(u.id_usuario == id_usuario).scalar_subquery()
+        parametro, limite, apostado, cuenta, pausa = (
+            await self._s.execute(
+                select(p, lim, consumo, estado, self._pausa_activa(id_usuario, ahora))
+                .outerjoin(
+                    lim, (lim.id_parametro == p.id_parametro) & (lim.id_usuario == id_usuario)
+                )
+                .where(p.tipo_limite == "apuesta_diaria")
+            )
+        ).one()
         if limite is None:
             limite = lim(
                 id_limite=uuid.uuid4(),
@@ -330,7 +335,13 @@ class RepositorioLimitesSql(_Repo):
             )
             self._s.add(limite)
             await self._s.flush()
-        return limite.id_limite, limite.valor_limite
+        return EstadoApuestas(
+            limite.id_limite,
+            limite.valor_limite,
+            int(apostado),
+            EstadoCuenta(cuenta) if cuenta is not None else None,
+            pausa,
+        )
 
     async def registrar_alerta(
         self, id_limite: UUID, porcentaje: int, accion: str, ahora: datetime
@@ -360,14 +371,15 @@ class RepositorioLimitesSql(_Repo):
         )
         return int(defecto or 3)
 
-    async def en_pausa(self, id_usuario: UUID, ahora: datetime) -> bool:
+    @staticmethod
+    def _pausa_activa(id_usuario: UUID, ahora: datetime) -> ColumnElement[bool]:
         pausa = m.PausaJuegoModelo
-        consulta = select(
-            exists().where(
-                pausa.id_usuario == id_usuario, pausa.fecha_inicio <= ahora, pausa.fecha_fin > ahora
-            )
+        return exists().where(
+            pausa.id_usuario == id_usuario, pausa.fecha_inicio <= ahora, pausa.fecha_fin > ahora
         )
-        return bool(await self._s.scalar(consulta))
+
+    async def en_pausa(self, id_usuario: UUID, ahora: datetime) -> bool:
+        return bool(await self._s.scalar(select(self._pausa_activa(id_usuario, ahora))))
 
 
 # ------------------------------------------------------------------ unidad de trabajo

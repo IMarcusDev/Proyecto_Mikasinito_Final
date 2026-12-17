@@ -11,7 +11,7 @@ from app.application.puertos import (
     Reloj,
     Transaccion,
 )
-from app.domain.billetera import TipoFicha, TipoTransaccion, inicio_del_dia_ecuador
+from app.domain.billetera import TipoFicha, TipoTransaccion
 from app.domain.cuenta import EstadoCuenta
 from app.domain.errores import ErrorConflicto, ErrorReglaNegocio
 
@@ -54,10 +54,8 @@ class RegistrarMovimientoJuego:
             transacciones = await uow.transacciones.de_partida(m.id_partida)
             if any(t.id_billetera != billetera.id_billetera for t in transacciones):
                 raise ErrorConflicto("La partida pertenece a otra billetera.")
-            id_limite, limite = await uow.limites.limite_apuestas(m.id_usuario, ahora)
-            apostado = await uow.transacciones.sumar_apuestas_desde(
-                billetera.id_billetera, inicio_del_dia_ecuador(ahora)
-            )
+            estado = await uow.limites.estado_apuestas(m.id_usuario, billetera.id_billetera, ahora)
+            apostado, limite = estado.apostado, estado.limite
             repetidas = [t for t in transacciones if t.tipo_transaccion == m.tipo]
             if repetidas:
                 if sum(t.monto_fichas for t in repetidas) != m.monto:
@@ -67,10 +65,9 @@ class RegistrarMovimientoJuego:
                 )
 
             if m.tipo is TipoTransaccion.APUESTA:
-                usuario = await uow.usuarios.por_id(m.id_usuario)
-                if usuario is None or usuario.estado_cuenta is not EstadoCuenta.ACTIVA:
+                if estado.estado_cuenta is not EstadoCuenta.ACTIVA:
                     raise ErrorReglaNegocio("Solo una cuenta activa puede jugar.", regla="RN-04")
-                if await uow.limites.en_pausa(m.id_usuario, ahora):
+                if estado.en_pausa:
                     raise ErrorReglaNegocio("Tu cuenta está en pausa.", regla="RN-13")
                 if apostado + m.monto > limite:
                     raise ErrorReglaNegocio(
@@ -93,7 +90,9 @@ class RegistrarMovimientoJuego:
                     (100, "bloqueo", "bloqueo_limite"),
                 ):
                     if apostado * 100 < limite * porcentaje <= nuevo_consumo * 100:
-                        await uow.limites.registrar_alerta(id_limite, porcentaje, accion, ahora)
+                        await uow.limites.registrar_alerta(
+                            estado.id_limite, porcentaje, accion, ahora
+                        )
                         await self._auditoria.publicar(
                             EventoAuditoria(
                                 evento,
